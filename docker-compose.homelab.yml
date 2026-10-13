@@ -1,0 +1,136 @@
+# Homelab deploy — app + one-shot migrate + postgres, fronted by the existing
+# external Traefik instance on the "proxy" network
+# (see ~/Documents/perso/homelab/traefik).
+#
+# Deploy from your workstation against the remote docker context:
+#   just init      # first time only: create the storage-pool directories
+#   just deploy    # `up -d --build` on the homelab context
+#   just seed      # first time only: import the card catalog + token art
+#
+# No registry: images are BUILT on the remote daemon (the build context is sent
+# over SSH). The compose file is read LOCALLY; secrets live in .env.homelab
+# (never committed, see .env.homelab.example).
+#
+# The single-proxy-hop topology is load-bearing: rate-limit keys
+# (server/utils/clientIp.ts) trust the RIGHTMOST X-Forwarded-For, i.e. exactly
+# one trusted proxy. Do NOT add a second proxy hop or publish the Nitro port, or
+# per-IP throttles become client-spoofable.
+
+services:
+  # One-shot: applies Prisma migrations, then exits. App waits for success.
+  # Reuses the runtime image, which ships the full node_modules + Prisma CLI for
+  # exactly this step (see Dockerfile).
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: "arpenteurs-online:${TAG:-local}"
+    container_name: arpenteurs-online-migrate
+    command: ["pnpm", "exec", "prisma", "migrate", "deploy"]
+    environment:
+      DATABASE_URL: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?schema=public"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: "arpenteurs-online:${TAG:-local}"
+    container_name: arpenteurs-online-app
+    environment:
+      NODE_ENV: production
+      NUXT_DATABASE_URL: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?schema=public"
+      # Same value under DATABASE_URL so the catalog import scripts (`just seed`
+      # → `compose run app …`) find it; the app runtime prefers NUXT_DATABASE_URL.
+      DATABASE_URL: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?schema=public"
+      # Public https origin — validated against WS upgrade Origin headers (CSWSH defense).
+      NUXT_PUBLIC_ORIGIN: "https://${APP_HOST}"
+      # /admin stays disabled while unset or left at the placeholder
+      NUXT_ADMIN_TOKEN: "${NUXT_ADMIN_TOKEN:-}"
+      NUXT_SCRYFALL_USER_AGENT: "${NUXT_SCRYFALL_USER_AGENT:-arpenteurs/0.1 (louis@gravyr.fr)}"
+    volumes:
+      # Download cache of the catalog import scripts — keeps a re-seed from
+      # re-downloading MTGJSON. Must be writable by the image's nonroot uid 65532.
+      - import_cache:/app/.cache
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - internal
+      - proxy
+    healthcheck:
+      # 127.0.0.1 (not localhost): the server binds IPv4 0.0.0.0, but localhost
+      # resolves to IPv6 [::1] in the container -> connection refused.
+      # /api/health does not touch the DB, so a DB blip doesn't restart the
+      # process holding the in-memory game rooms.
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+    labels:
+      - traefik.enable=true
+      # Which docker network Traefik should use to reach this container
+      - traefik.docker.network=proxy
+      - traefik.http.services.arpenteurs-online.loadbalancer.server.port=3000
+      # HTTPS router (WebSockets ride the same router — Traefik upgrades natively)
+      - traefik.http.routers.arpenteurs-online.rule=Host(`${APP_HOST}`)
+      - traefik.http.routers.arpenteurs-online.entrypoints=websecure
+      - traefik.http.routers.arpenteurs-online.tls=true
+      - traefik.http.routers.arpenteurs-online.tls.certresolver=le
+      # HTTP router -> redirect to HTTPS
+      - traefik.http.routers.arpenteurs-online-http.rule=Host(`${APP_HOST}`)
+      - traefik.http.routers.arpenteurs-online-http.entrypoints=web
+      - traefik.http.routers.arpenteurs-online-http.middlewares=arpenteurs-online-redirect
+      - traefik.http.middlewares.arpenteurs-online-redirect.redirectscheme.scheme=https
+
+  db:
+    image: postgres:17-alpine
+    container_name: arpenteurs-online-db
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_DB: "${POSTGRES_DB}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+networks:
+  # Owned by the standalone Traefik stack; we only attach to it.
+  proxy:
+    external: true
+  # Private network for app <-> db traffic only.
+  internal:
+
+# Pinned to the storage pool, like the other homelab stacks. The host
+# directories must exist (with the container_file_t SELinux label) before
+# `up` — `just init` creates them; Docker will not.
+volumes:
+  postgres_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/storage-pool/appdata/arpenteurs-online/db-data
+  import_cache:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/storage-pool/appdata/arpenteurs-online/import-cache

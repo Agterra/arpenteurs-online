@@ -36,6 +36,21 @@ pnpm dev
 | `pnpm cards:import` | idempotent catalog refresh (weekly / after set releases) |
 | `pnpm db:studio` | Prisma Studio |
 
+## Deploy (homelab)
+
+Same pattern as the other homelab stacks: `docker-compose.homelab.yml` runs app +
+one-shot Prisma migrate + Postgres on the `homelab` docker context, routed by the
+shared Traefik on the external `proxy` network. Images are built on the remote
+daemon (no registry) and tagged with the `package.json` version.
+
+```bash
+cp .env.homelab.example .env.homelab   # fill in the secrets
+just init                              # first time: create /mnt/storage-pool/appdata/arpenteurs-online/*
+just deploy                            # build on the homelab + (re)start
+just seed                              # first time: import the card catalog + token art
+just logs | just ps | just backup
+```
+
 ## Architecture
 
 `docs/PLAN.md` is the source of truth; `docs/design/` holds the research and design inputs. Highlights:
